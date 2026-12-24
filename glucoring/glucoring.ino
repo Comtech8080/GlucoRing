@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <BLEDevice.h>
+#include <BLEAdvertising.h>
 #include <BLEUtils.h>
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
@@ -531,6 +532,16 @@ void setup() {
   if(!packets) { Serial.println("BLE queue allocation failed"); return; }
 
   BLEDevice::init("GlucoRing");
+  // Advertise only the device ID, not health data. Phone discovery uses a separate UUID.
+  uint8_t discovery[5] = {1, uint8_t(ringId), uint8_t(ringId>>8), uint8_t(ringId>>16), uint8_t(ringId>>24)};
+  BLEAdvertisementData discoveryData;
+  discoveryData.setServiceData(BLEUUID("4fafc202-1fb5-459e-8fcc-c5c9c331914b"), String(discovery, sizeof discovery));
+  BLEAdvertising *advertising = BLEDevice::getAdvertising();
+  advertising->setAdvertisementType(ADV_TYPE_NONCONN_IND);
+  advertising->setScanResponse(false);
+  if (!advertising->setAdvertisementData(discoveryData) || !advertising->start()) {
+    Serial.println("Ring discovery advertising unavailable; use serial Ring ID");
+  }
   xTaskCreatePinnedToCore(startScanTask, "bleScan", 8192, NULL, 1, NULL, 0);
 
   Serial.println("Scanning for GlucoTrail broadcasts...");

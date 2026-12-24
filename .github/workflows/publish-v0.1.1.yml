@@ -1,0 +1,49 @@
+name: Publish GlucoRing v0.1.1
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-v0.1.1.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: publish-glucoring-v0.1.1
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Protocol tests
+        run: g++ -std=c++11 -Wall -Wextra tests/ring_protocol_test.cpp -o /tmp/ring-test && /tmp/ring-test
+      - uses: arduino/setup-arduino-cli@v2
+      - run: arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+      - run: arduino-cli core install esp32:esp32@3.2.1 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+      - run: arduino-cli lib install "GFX Library for Arduino@1.5.9"
+      - run: arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app --output-dir build glucoring
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glucoring-esp32
+          path: build/
+      - name: Package firmware and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view v0.1.1 >/dev/null 2>&1; then
+            echo "::error::Release already exists; refusing overwrite."
+            exit 1
+          fi
+          test -s build/glucoring.ino.bin
+          mkdir -p dist
+          (cd build && zip -r ../dist/GlucoRing-v0.1.1-ESP32.zip .)
+          (cd dist && sha256sum GlucoRing-v0.1.1-ESP32.zip > GlucoRing-v0.1.1-ESP32.zip.sha256)
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          Adds opt-in phone discovery support to the firmware (the display advertises its Ring ID, no health readings). Features: six layouts, individual display settings, optional estimated insulin, rotation, night mode and brightness.
+          Compiled for ESP32 Dev Module, Huge APP partition, Arduino ESP32 3.2.1 and Arduino_GFX 1.5.9. Use the source sketch in Arduino IDE for uploading with your verified pin configuration.
+          Default brightness is software colour dimming; real PWM requires a verified compatible backlight connection and user-selected GPIO.
+          Physical hardware/BLE testing remains outstanding. Companion display only; do not use the rough linear insulin estimate to make dosing decisions.
+          NOTES
+          gh release create v0.1.1 dist/* --target "$GITHUB_SHA" --title "GlucoRing v0.1.1" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
