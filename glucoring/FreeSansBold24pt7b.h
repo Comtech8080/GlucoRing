@@ -1,6 +1,5 @@
-#line 1 "C:\\Users\\mitch\\Projects\\GlucoRing\\glucoring\\FreeSansBold24pt7b.h"
 #pragma once
-#include <Adafruit_GFX.h>
+#include <Arduino_GFX.h>
 
 const uint8_t FreeSansBold24pt7bBitmaps[] PROGMEM = {
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
