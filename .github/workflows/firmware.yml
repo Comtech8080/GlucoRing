@@ -1,0 +1,23 @@
+name: ESP32 firmware validation
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Protocol tests
+        run: g++ -std=c++11 -Wall -Wextra tests/ring_protocol_test.cpp -o /tmp/ring-test && /tmp/ring-test
+      - uses: arduino/setup-arduino-cli@v2
+      - run: arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+      - run: arduino-cli core install esp32:esp32@3.2.1 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+      - run: arduino-cli lib install "GFX Library for Arduino@1.5.9"
+      - run: arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app --output-dir build glucoring
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glucoring-esp32
+          path: build/

@@ -6,6 +6,10 @@
 #include <BLEAdvertisedDevice.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <freertos/queue.h>
+#include <Preferences.h>
+#include <esp_arduino_version.h>
+#include "RingProtocol.h"
 #include "FreeSansBold24pt7b.h"
 
 // ==================================================
@@ -37,6 +41,34 @@ volatile unsigned long latestReadingMs = 0;
 
 volatile unsigned long adsSeen = 0;
 volatile unsigned long glucoAdsSeen = 0;
+Preferences prefs;
+RingConfig config;
+uint32_t ringId;
+unsigned long configMs=0, clockMs=0, insulinMs=0;
+int localMinute=-1, insulinTenths=0, insulinMinutes=0;
+bool insulinValid=false, sourceStale=false;
+bool pwmReady=false;
+uint8_t brightness=100;
+// Set only after verifying your screen exposes a suitable BL/LED control.
+// Do not drive a bare LED backlight directly from a GPIO.
+#ifndef GLUCORING_BL_PIN
+#define GLUCORING_BL_PIN -1
+#endif
+#ifndef GLUCORING_BL_ACTIVE_LOW
+#define GLUCORING_BL_ACTIVE_LOW 0
+#endif
+struct Packet { uint8_t bytes[12]; uint8_t len; };
+QueueHandle_t packets;
+int sampleValues[12], sampleCount=0, lastSampleMinute=-1;
+void addSample(int minute,int value) {
+  if(minute==lastSampleMinute) return;
+  if(lastSampleMinute>=0 && (minute<=lastSampleMinute || minute-lastSampleMinute>5)) sampleCount=0;
+  lastSampleMinute=minute;
+  if(sampleCount==12) { for(int i=1;i<12;i++) sampleValues[i-1]=sampleValues[i]; sampleCount--; }
+  sampleValues[sampleCount++]=value;
+}
+
+
 
 // COLORS (RGB565)
 #define BLACK       0x0000
@@ -60,29 +92,12 @@ class GlucoScanCallbacks : public BLEAdvertisedDeviceCallbacks {
     if (!dev.haveServiceData()) return;
     if (!dev.getServiceDataUUID().equals(glucoUuid)) return;
 
-    String data = dev.getServiceData();
-    if (data.length() < 8) return;
-
-    uint8_t version = (uint8_t)data[0];
-    if (version != 0x01) return;
-
-    uint8_t flags = (uint8_t)data[1];
-    latestValid = (flags & 0x01) != 0;
-    latestMmol = (flags & 0x02) != 0;
-    latestGlucose = (uint8_t)data[2] | ((uint8_t)data[3] << 8);
-    latestTrend = (int8_t)data[4];
-    latestQuality = (uint8_t)data[5];
-    latestSensorMinute = (uint8_t)data[6] | ((uint8_t)data[7] << 8);
-    if (data.length() >= 12) {
-      lowLimitMgDl = (uint8_t)data[8] | ((uint8_t)data[9] << 8);
-      highLimitMgDl = (uint8_t)data[10] | ((uint8_t)data[11] << 8);
-    }
-    latestReadingMs = millis();
-    glucoAdsSeen++;
-
-    Serial.printf("GlucoTrail: %d mg/dL trend=%d q=%d min=%d valid=%d rssi=%d\n",
-                  latestGlucose, latestTrend, latestQuality, latestSensorMinute,
-                  latestValid ? 1 : 0, dev.getRSSI());
+    auto data = dev.getServiceData();
+    if (data.length() < 8 || data.length() > 12) return;
+    Packet p{};
+    p.len=data.length();
+    for(unsigned i=0;i<p.len;i++) p.bytes[i]=(uint8_t)data[i];
+    xQueueSend(packets, &p, 0);
   }
 };
 
@@ -91,7 +106,7 @@ class GlucoScanCallbacks : public BLEAdvertisedDeviceCallbacks {
 // leak in the BLE stack is released instead of accumulating until a reset.
 void startScanTask(void *param) {
   BLEScan *scan = BLEDevice::getScan();
-  scan->setAdvertisedDeviceCallbacks(new GlucoScanCallbacks());
+  scan->setAdvertisedDeviceCallbacks(new GlucoScanCallbacks(), true);
   scan->setActiveScan(true);
   scan->setInterval(1349);
   scan->setWindow(200);
@@ -100,6 +115,61 @@ void startScanTask(void *param) {
     scan->clearResults();
   }
   vTaskDelete(NULL);
+}
+
+void consumePackets() {
+  Packet p;
+  while(xQueueReceive(packets, &p, 0)==pdTRUE) {
+    const uint8_t *d=p.bytes;
+    if(d[0]==1 && (p.len==8 || p.len==12)) {
+      latestValid=(d[1]&1)!=0; latestMmol=(d[1]&2)!=0;
+      latestGlucose=u16(d+2); latestTrend=(int8_t)d[4];
+      latestQuality=d[5]; latestSensorMinute=u16(d+6);
+      sourceStale=!latestValid && latestSensorMinute==65535;
+      if(p.len==12 && u16(d+8)<u16(d+10)) { lowLimitMgDl=u16(d+8); highLimitMgDl=u16(d+10); }
+      latestReadingMs=millis(); glucoAdsSeen++;
+      if(latestValid && latestSensorMinute>=60) addSample(latestSensorMinute,latestGlucose);
+      else { sampleCount=0; lastSampleMinute=-1; }
+    } else if(d[0]==2 && p.len==12 && u16(d+6)<1440) {
+      localMinute=u16(d+6); clockMs=millis();
+      insulinValid=(d[1]==1 && u16(d+4)<=360);
+      insulinTenths=u16(d+2); insulinMinutes=u16(d+4); insulinMs=millis();
+    } else if(d[0]==3) {
+      RingConfig incoming;
+      if(decodeConfig(d,p.len,ringId,incoming) && memcmp(&config,&incoming,sizeof config)!=0) {
+        config=incoming; configMs=millis();
+        prefs.putBytes("config", &config, sizeof config);
+      }
+    }
+  }
+}
+
+uint16_t dimColor(uint16_t c) {
+  if(pwmReady) return c;
+  unsigned r=((c>>11)&31)*brightness/100;
+  unsigned g=((c>>5)&63)*brightness/100;
+  unsigned b=(c&31)*brightness/100;
+  return (r<<11)|(g<<5)|b;
+}
+void setBrightness(uint8_t value) {
+  brightness=value;
+  if (!pwmReady) return;
+  uint32_t duty=value*255UL/100;
+  if(GLUCORING_BL_ACTIVE_LOW) duty=255-duty;
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(GLUCORING_BL_PIN,duty);
+#else
+  ledcWrite(7,duty);
+#endif
+}
+void initBrightness() {
+  if(GLUCORING_BL_PIN<0) return;
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  pwmReady=ledcAttach(GLUCORING_BL_PIN,5000,8);
+#else
+  pwmReady=ledcSetup(7,5000,8)>0;
+  if(pwmReady) ledcAttachPin(GLUCORING_BL_PIN,7);
+#endif
 }
 
 // ==================================================
@@ -129,7 +199,7 @@ void drawCenteredText(const String &text, int baselineY, int textSize, uint16_t 
 // ==================================================
 
 bool staleNow() {
-  return latestReadingMs == 0 || (millis() - latestReadingMs > 90000);
+  return sourceStale || latestReadingMs == 0 || (millis() - latestReadingMs > 90000);
 }
 
 bool belowLowNow() {
@@ -347,15 +417,90 @@ void drawStatus() {
 // DRAW DISPLAY (full)
 // ==================================================
 
-void drawDisplay() {
+String statusLabel() {
+  if(staleNow()) return "STALE";
+  if(warmupNow()) return "WARM-UP";
+  if(!latestValid) return "WAITING";
+  if(belowLowNow()) return "LOW";
+  if(ultraHighNow()) return "VERY HIGH";
+  if(highOnlyNow()) return "HIGH";
+  return "IN RANGE";
+}
+bool haveInsulin() { return insulinValid && insulinMs && millis()-insulinMs<=60000 && !staleNow(); }
+String insulinValue() { return haveInsulin() ? String(insulinTenths/10.0,1)+" U" : "-- U"; }
+String insulinTime() {
+  if(!haveInsulin()) return "Unavailable";
+  int m=insulinMinutes;
+  return String(m/60)+"h "+String(m%60)+"m left";
+}
+void drawInsulin(int y, int scale=2) {
+  drawCenteredText("LINEAR EST. IOB", y, 1, dimColor(GREY));
+  drawCenteredText(insulinValue(), y+13, scale, dimColor(BLUE));
+  drawCenteredText(insulinTime(), y+13+scale*8+5, 1, dimColor(WHITE));
+}
+String glucoseValue() { return latestMmol ? String(latestGlucose/18.0,1) : String(latestGlucose); }
+void drawNumber(int y, int scale, uint16_t color) {
+  String v=glucoseValue();
+  gfx->setFont(&FreeSansBold24pt7b); gfx->setTextSize(scale);
+  int16_t x1,y1; uint16_t w,h;
+  gfx->getTextBounds(v.c_str(),0,0,&x1,&y1,&w,&h);
+  if(w>190) scale=1;
+  drawCenteredText(v,y,scale,color,&FreeSansBold24pt7b);
+}
+void drawDisplay(uint8_t layout) {
   gfx->fillScreen(BLACK);
-  uint16_t ringColor = getRingColor();
+  uint16_t ringColor=dimColor(getRingColor());
   drawRing(ringColor);
-  if (latestValid && !staleNow() && !warmupNow()) {
-    drawTrendArrow(latestTrend, 120, 52, ringColor);
+  if(staleNow() || warmupNow() || !latestValid) {
+    drawCenteredText(statusLabel(),100,3,dimColor(WHITE));
+    if(warmupNow()) drawCenteredText(String(60-latestSensorMinute)+" min left",140,2,dimColor(WHITE));
+    else drawCenteredText("Check GlucoTrail",140,2,dimColor(WHITE));
+    return;
   }
-  drawGlucose();
-  drawStatus();
+  uint16_t fg=dimColor(WHITE), status=dimColor(getStatusColor());
+  String units=latestMmol?"mmol/L":"mg/dL";
+  if(layout==0) {
+    drawTrendArrow(latestTrend,120,50,status);
+    drawNumber(141,2,fg);
+    drawCenteredText(units,146,1,fg);
+    drawCenteredText(statusLabel(),174,2,status);
+  } else if(layout==3) {
+    drawTrendArrow(latestTrend,120,45,status);
+    drawNumber(135,2,fg);
+    drawCenteredText(units,138,1,fg);
+    drawCenteredText(statusLabel(),153,1,status);
+    drawInsulin(170,2);
+  } else if(layout==5) {
+    drawNumber(96,1,fg);
+    drawTrendArrow(latestTrend,120,120,status);
+    drawCenteredText(units+" / "+statusLabel(),145,1,status);
+    drawInsulin(164,1);
+  } else {
+    if(layout==2) {
+      for(int r=101;r>=98;r--) gfx->drawCircle(120,120,r,dimColor(haveInsulin()?BLUE:DARKBLUE));
+    }
+    drawTrendArrow(latestTrend,120,39,status);
+    drawNumber(99,1,fg);
+    drawCenteredText(units,102,1,fg);
+    drawCenteredText(statusLabel(),116,1,status);
+    if(layout==4) {
+      if(sampleCount>=2) {
+        int lo=sampleValues[0], hi=lo;
+        for(int i=1;i<sampleCount;i++) { lo=min(lo,sampleValues[i]); hi=max(hi,sampleValues[i]); }
+        for(int i=1;i<sampleCount;i++) {
+          int x0=48+(i-1)*144/(sampleCount-1), x1=48+i*144/(sampleCount-1);
+          int y0=hi==lo?139:151-(sampleValues[i-1]-lo)*24/(hi-lo);
+          int y1=hi==lo?139:151-(sampleValues[i]-lo)*24/(hi-lo);
+          gfx->drawLine(x0,y0,x1,y1,status);
+        }
+      } else drawCenteredText("Collecting trend",137,1,dimColor(GREY));
+      drawCenteredText("LINEAR EST. IOB / TIME",156,1,dimColor(GREY));
+      drawCenteredText(insulinValue()+" / "+(haveInsulin()?String(insulinMinutes)+"m":"--"),174,2,dimColor(BLUE));
+    } else {
+      gfx->drawFastHLine(47,135,146,dimColor(GREY));
+      drawInsulin(145,3);
+    }
+  }
 }
 
 // ==================================================
@@ -372,7 +517,18 @@ void setup() {
     return;
   }
 
-  drawDisplay();
+  ringId=(uint32_t)ESP.getEfuseMac();
+  Serial.printf("Ring ID: %08lX\n", (unsigned long)ringId);
+  prefs.begin("glucoring", false);
+  if(prefs.getBytesLength("config")==sizeof config) {
+    RingConfig saved;
+    prefs.getBytes("config",&saved,sizeof saved);
+    if(configValid(saved)) config=saved;
+  }
+  initBrightness(); setBrightness(config.brightness);
+  drawDisplay(config.day);
+  packets=xQueueCreate(32,sizeof(Packet));
+  if(!packets) { Serial.println("BLE queue allocation failed"); return; }
 
   BLEDevice::init("GlucoRing");
   xTaskCreatePinnedToCore(startScanTask, "bleScan", 8192, NULL, 1, NULL, 0);
@@ -385,65 +541,29 @@ void setup() {
 // ==================================================
 
 void loop() {
-  // Heartbeat every 5 seconds.
-  static unsigned long lastBeat = 0;
-  if (millis() - lastBeat >= 5000) {
-    lastBeat = millis();
-    unsigned long ageMs = (latestReadingMs == 0) ? 0 : (millis() - latestReadingMs);
-    Serial.printf("--- heartbeat: ads=%lu gluco=%lu age=%lus stale=%d heap=%lu ---\n",
-                  adsSeen, glucoAdsSeen, ageMs / 1000UL,
-                  staleNow() ? 1 : 0, (unsigned long)ESP.getFreeHeap());
+  if(!packets) { delay(1000); return; }
+  consumePackets();
+  // Phone time is refreshed by supplemental packets. After a reboot or
+  // extended disconnect, default to daytime rather than silently dimming.
+  int minute = localMinute>=0 && millis()-clockMs<3600000UL ?
+    (localMinute+(millis()-clockMs)/60000UL)%1440 : -1;
+  bool night=isNight(config,minute);
+  uint8_t layout=layoutNow(config,night,(millis()-configMs)/1000UL);
+  uint8_t target=night?config.dim:config.brightness;
+  // Warnings override dimming, never switch off a stale screen.
+  if(staleNow() || criticalNow()) target=100;
+  static String lastKey;
+  static uint16_t lastRing=0;
+  uint16_t ring=getRingColor();
+  String key=String(layout)+"/"+String(target)+"/"+String(latestGlucose)+"/"+
+    String(latestTrend)+"/"+String(lastSampleMinute)+"/"+String(latestMmol)+"/"+statusLabel()+"/"+
+    String(warmupNow()?latestSensorMinute:0)+"/"+insulinValue()+"/"+insulinTime();
+  if(key!=lastKey) {
+    setBrightness(target);
+    drawDisplay(layout);
+    lastKey=key; lastRing=ring;
+  } else if(ring!=lastRing) {
+    drawRingColor(dimColor(ring)); lastRing=ring;
   }
-
-  uint16_t ringColor = getRingColor();   // includes the blink phase
-
-  static uint16_t lastRing = 0xFFFF;
-  static int lastGlucose = 0x7FFFFFFF;
-  static bool lastMmol = false;
-  static bool lastValid = false;
-  static bool lastStale = false;
-  static int lastLow = -1;
-  static int lastHigh = -1;
-  static bool first = true;
-
-  bool stale = staleNow();
-
-  // One-shot console message and display power when the stale state changes.
-  if (stale != lastStale) {
-    if (stale && latestReadingMs != 0) {
-      // Lost the connection after having data — blank the screen.
-      gfx->displayOff();
-      unsigned long ageMs = millis() - latestReadingMs;
-      Serial.printf(">>> STALE: no broadcast for %lus (last min=%d)\n",
-                    ageMs / 1000UL, latestSensorMinute);
-    } else if (!stale) {
-      // Reconnected — turn the screen back on.
-      gfx->displayOn();
-      Serial.printf(">>> RECOVERED: broadcast received (min=%d)\n",
-                    latestSensorMinute);
-    }
-  }
-
-  bool dataChanged = first ||
-    latestGlucose != lastGlucose || latestMmol != lastMmol ||
-    latestValid != lastValid || stale != lastStale ||
-    lowLimitMgDl != lastLow || highLimitMgDl != lastHigh;
-
-  if (dataChanged) {
-    first = false;
-    lastGlucose = latestGlucose;
-    lastMmol = latestMmol;
-    lastValid = latestValid;
-    lastStale = stale;
-    lastLow = lowLimitMgDl;
-    lastHigh = highLimitMgDl;
-    lastRing = ringColor;
-    drawDisplay();
-  } else if (ringColor != lastRing) {
-    // Only the blink phase changed — redraw just the ring (no flicker).
-    lastRing = ringColor;
-    drawRingColor(ringColor);
-  }
-
   delay(100);
 }
